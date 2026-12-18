@@ -1,0 +1,4 @@
+FROM scratch
+COPY bin/gateway /gateway
+EXPOSE 8080
+ENTRYPOINT ["/gateway"]

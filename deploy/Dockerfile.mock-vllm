@@ -1,0 +1,4 @@
+FROM scratch
+COPY bin/mock-vllm /mock-vllm
+EXPOSE 8000
+ENTRYPOINT ["/mock-vllm"]

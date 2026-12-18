@@ -1,0 +1,100 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: inferroute
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mock-vllm
+  namespace: inferroute
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mock-vllm
+  template:
+    metadata:
+      labels:
+        app: mock-vllm
+    spec:
+      containers:
+        - name: mock-vllm
+          image: inferroute/mock-vllm:v0.1
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-addr=:8000"
+            - "-model=qwen2.5-7b-mock"
+            - "-ttft=150ms"
+            - "-token-interval=120ms"
+            - "-default-tokens=12"
+            - "-max-running=2"
+          ports:
+            - containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 1
+            periodSeconds: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-vllm
+  namespace: inferroute
+spec:
+  selector:
+    app: mock-vllm
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inferroute-gateway
+  namespace: inferroute
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: inferroute-gateway
+  template:
+    metadata:
+      labels:
+        app: inferroute-gateway
+    spec:
+      containers:
+        - name: gateway
+          image: inferroute/gateway:v0.1
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: BACKEND_URL
+              value: "http://mock-vllm:8000"
+          args:
+            - "-addr=:8080"
+            - "-dial-timeout=3s"
+            - "-response-header-timeout=30s"
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: inferroute-gateway
+  namespace: inferroute
+spec:
+  selector:
+    app: inferroute-gateway
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080

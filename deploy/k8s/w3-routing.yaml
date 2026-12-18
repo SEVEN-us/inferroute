@@ -1,0 +1,74 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mock-vllm
+  namespace: inferroute
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: mock-vllm
+  template:
+    metadata:
+      labels:
+        app: mock-vllm
+    spec:
+      containers:
+        - name: mock-vllm
+          image: inferroute/mock-vllm:v0.1
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-addr=:8000"
+            - "-model=qwen2.5-7b-mock"
+            - "-ttft=120ms"
+            - "-token-interval=80ms"
+            - "-default-tokens=10"
+            - "-max-running=2"
+          ports:
+            - containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 1
+            periodSeconds: 2
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inferroute-gateway
+  namespace: inferroute
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: inferroute-gateway
+  template:
+    metadata:
+      labels:
+        app: inferroute-gateway
+    spec:
+      serviceAccountName: inferroute-gateway
+      containers:
+        - name: gateway
+          image: inferroute/gateway:v0.3
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-addr=:8080"
+            - "-namespace=inferroute"
+            - "-service=mock-vllm"
+            - "-backend-port=8000"
+            - "-strategy=least-load"
+            - "-scrape-interval=1s"
+            - "-scrape-timeout=500ms"
+            - "-stale-after=5s"
+            - "-dial-timeout=3s"
+            - "-response-header-timeout=30s"
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 2
