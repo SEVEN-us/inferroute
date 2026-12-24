@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/csv"
@@ -14,12 +13,14 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"inferroute/internal/bench"
 	"inferroute/internal/gateway"
 	"inferroute/internal/metrics"
 	"inferroute/internal/mockvllm"
@@ -34,18 +35,16 @@ type staticPool struct {
 func (p *staticPool) Endpoints() []*gateway.Endpoint { return p.eps }
 
 type reqSample struct {
-	workload     string
-	strategy     string
-	reqIdx       int
-	backend      string
-	status       int
-	ttftMs       float64
-	tpotMs       float64
-	totalMs      float64
-	promptTok    int
-	compTok      int
-	predCached   int
-	actualCached int
+	bench.Stream
+	workload      string
+	strategy      string
+	reqIdx        int
+	backend       string
+	status        int
+	streamError   string
+	totalMs       float64
+	predCached    int
+	hasPrediction bool
 }
 
 type workloadItem struct {
@@ -64,6 +63,7 @@ type workloadDef struct {
 type runSummary struct {
 	strategy       string
 	reqsOK         int
+	cacheCount     int
 	reqsErr        int
 	p50TTFTMs      float64
 	p99TTFTMs      float64
@@ -76,21 +76,49 @@ type runSummary struct {
 	falseHitPct    float64
 }
 
-func scrapeCounterTotals(urls []string) (hits, queries int64) {
-	client := &http.Client{Timeout: 3 * time.Second}
-	for _, u := range urls {
-		resp, err := client.Get(strings.TrimRight(u, "/") + "/metrics")
-		if err != nil {
-			continue
+func (s reqSample) hasCacheMeasurement() bool {
+	return s.successful() && s.ValidCache()
+}
+
+func scrapeCounters(urls []string) []metrics.PodMetrics {
+	readings := make([]metrics.PodMetrics, len(urls))
+	for i, u := range urls {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		m, err := bench.Scrape(ctx, u)
+		cancel()
+		if err != nil || !m.HasHits || !m.HasQueries || m.PrefixCacheHits < 0 || m.PrefixCacheQueries < m.PrefixCacheHits {
+			return nil
 		}
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-		resp.Body.Close()
-		if parsed, err := metrics.ParsePrometheus(string(raw)); err == nil {
-			hits += parsed.PrefixCacheHits
-			queries += parsed.PrefixCacheQueries
-		}
+		readings[i] = m
 	}
-	return hits, queries
+	return readings
+}
+
+func counterRate(before, after []metrics.PodMetrics) float64 {
+	if len(before) != len(after) {
+		return math.NaN()
+	}
+	var hits, queries int64
+	for i, m := range after {
+		h := m.PrefixCacheHits - before[i].PrefixCacheHits
+		q := m.PrefixCacheQueries - before[i].PrefixCacheQueries
+		if h < 0 || q < h {
+			return math.NaN()
+		}
+		hits += h
+		queries += q
+	}
+	if queries == 0 {
+		return math.NaN()
+	}
+	return 100 * float64(hits) / float64(queries)
+}
+
+func metric(v float64, suffix string) string {
+	if math.IsNaN(v) {
+		return "N/A"
+	}
+	return fmt.Sprintf("%.1f%s", v, suffix)
 }
 
 func makeRealisticSystemPrompt(tag string, approxBlocks int) string {
@@ -136,7 +164,7 @@ func buildWorkloads(selector string, reqsPerWorkload, promptBlocks, maxOutTokens
 	randomItems := make([]workloadItem, reqsPerWorkload)
 	for i := 0; i < reqsPerWorkload; i++ {
 		randomItems[i] = workloadItem{
-			sys:       makeRealisticSystemPrompt(fmt.Sprintf("UniqueReq_%d_%d", time.Now().UnixNano()%10000, i), promptBlocks),
+			sys:       makeRealisticSystemPrompt(fmt.Sprintf("UniqueReq_%d", i), promptBlocks),
 			user:      fmt.Sprintf("Unique question %d: give a concise answer.", i+1),
 			maxTokens: maxOutTokens,
 		}
@@ -184,6 +212,10 @@ func buildWorkloads(selector string, reqsPerWorkload, promptBlocks, maxOutTokens
 	return filtered
 }
 
+func (s reqSample) successful() bool {
+	return s.status == http.StatusOK && s.streamError == ""
+}
+
 func runSingleStrategy(
 	backendURLs []string,
 	model string,
@@ -196,7 +228,7 @@ func runSingleStrategy(
 	maxQueuePerPod int64,
 	maxKVUsage float64,
 	prefixBonus float64,
-	headerTimeout time.Duration,
+	headerTimeout, requestTimeout time.Duration,
 ) (runSummary, []reqSample) {
 	eps := make([]*gateway.Endpoint, 0, len(backendURLs))
 	store := metrics.NewStore()
@@ -244,6 +276,7 @@ func runSingleStrategy(
 	defer gwSrv.Close()
 
 	client := &http.Client{
+		Timeout: requestTimeout,
 		Transport: &http.Transport{
 			MaxIdleConns:        256,
 			MaxIdleConnsPerHost: 256,
@@ -271,95 +304,35 @@ func runSingleStrategy(
 		}
 		defer resp.Body.Close()
 
-		pred, _ := strconv.Atoi(resp.Header.Get("X-InferRoute-Predicted-Cached-Tokens"))
+		pred, predErr := strconv.Atoi(resp.Header.Get("X-InferRoute-Predicted-Cached-Tokens"))
 		sample := reqSample{
-			workload:   wl.id,
-			strategy:   string(strategy),
-			reqIdx:     idxNum,
-			backend:    resp.Header.Get("X-InferRoute-Backend"),
-			status:     resp.StatusCode,
-			predCached: pred,
+			workload:      wl.id,
+			strategy:      string(strategy),
+			reqIdx:        idxNum,
+			backend:       resp.Header.Get("X-InferRoute-Backend"),
+			status:        resp.StatusCode,
+			predCached:    pred,
+			hasPrediction: predErr == nil && pred >= 0 && (strategy == router.StrategyPrefixAware || strategy == router.StrategyHybrid),
 		}
 		if resp.StatusCode != http.StatusOK {
 			_, _ = io.Copy(io.Discard, resp.Body)
 			return sample
 		}
 
-		var (
-			firstTokAt time.Time
-			lastTokAt  time.Time
-			tokenEvts  int
-		)
-		sc := bufio.NewScanner(resp.Body)
-		sc.Buffer(make([]byte, 64*1024), 1024*1024)
-		for sc.Scan() {
-			line := sc.Text()
-			if !strings.HasPrefix(line, "data: ") {
-				continue
-			}
-			data := strings.TrimPrefix(line, "data: ")
-			if data == "[DONE]" {
-				break
-			}
-			var chunk struct {
-				Choices []struct {
-					Delta struct {
-						Content string `json:"content"`
-					} `json:"delta"`
-				} `json:"choices"`
-				Usage *struct {
-					PromptTokens        int `json:"prompt_tokens"`
-					CompletionTokens    int `json:"completion_tokens"`
-					PromptTokensDetails *struct {
-						CachedTokens int `json:"cached_tokens"`
-					} `json:"prompt_tokens_details"`
-				} `json:"usage"`
-			}
-			if json.Unmarshal([]byte(data), &chunk) == nil {
-				if len(chunk.Choices) > 0 && chunk.Choices[0].Delta.Content != "" {
-					now := time.Now()
-					if firstTokAt.IsZero() {
-						firstTokAt = now
-					}
-					lastTokAt = now
-					tokenEvts++
-				}
-				if chunk.Usage != nil {
-					sample.promptTok = chunk.Usage.PromptTokens
-					sample.compTok = chunk.Usage.CompletionTokens
-					if chunk.Usage.PromptTokensDetails != nil {
-						sample.actualCached = chunk.Usage.PromptTokensDetails.CachedTokens
-					}
-				}
-			}
-		}
-
-		totalDur := time.Since(reqStart)
-		sample.totalMs = float64(totalDur.Microseconds()) / 1000.0
-		if !firstTokAt.IsZero() {
-			sample.ttftMs = float64(firstTokAt.Sub(reqStart).Microseconds()) / 1000.0
-			decodeSteps := sample.compTok - 1
-			if decodeSteps <= 0 {
-				decodeSteps = tokenEvts - 1
-			}
-			if decodeSteps > 0 && lastTokAt.After(firstTokAt) {
-				sample.tpotMs = (float64(lastTokAt.Sub(firstTokAt).Microseconds()) / 1000.0) / float64(decodeSteps)
-			}
-		} else {
-			sample.ttftMs = sample.totalMs
-		}
-		if sample.compTok == 0 {
-			sample.compTok = tokenEvts
-		}
+		sample.streamError = sample.ReadSSE(resp.Body, reqStart)
+		sample.totalMs = float64(time.Since(reqStart).Microseconds()) / 1000
 		return sample
 	}
 
 	// Sequential warmup (if defined)
 	for i, wItem := range wl.warmup {
-		_ = sendStream(-(i + 1), wItem)
+		sample := sendStream(-(i + 1), wItem)
+		if !sample.successful() {
+			fatalf("warmup failed: status=%d stream_error=%s", sample.status, sample.streamError)
+		}
 	}
 
-	hitsBefore, queriesBefore := scrapeCounterTotals(backendURLs)
+	before := scrapeCounters(backendURLs)
 
 	type job struct {
 		idx  int
@@ -393,39 +366,48 @@ func runSingleStrategy(
 	wg.Wait()
 	elapsed := time.Since(start)
 
-	hitsAfter, queriesAfter := scrapeCounterTotals(backendURLs)
+	after := scrapeCounters(backendURLs)
 
 	var (
-		ttfts        []float64
-		tpotSum      float64
-		tpotCount    int
-		promptTokSum int
-		cachedTokSum int
-		compTokSum   int
-		maeSum       float64
-		predHits     int
-		falseHits    int
-		okCount      int
-		errCount     int
+		ttfts              []float64
+		tpotSum            float64
+		tpotCount          int
+		promptTokSum       int
+		cachedTokSum       int
+		compTokSum         int
+		maeSum             float64
+		cacheCount, paired int
+		predHits           int
+		falseHits          int
+		okCount            int
+		errCount           int
 	)
 	for _, s := range samples {
-		if s.status != http.StatusOK {
+		if !s.successful() {
 			errCount++
 			continue
 		}
 		okCount++
-		ttfts = append(ttfts, s.ttftMs)
-		if s.tpotMs > 0 {
-			tpotSum += s.tpotMs
+		ttfts = append(ttfts, s.TTFTMs)
+		if s.TPOTMs > 0 {
+			tpotSum += s.TPOTMs
 			tpotCount++
 		}
-		promptTokSum += s.promptTok
-		cachedTokSum += s.actualCached
-		compTokSum += s.compTok
-		maeSum += math.Abs(float64(s.predCached - s.actualCached))
+		compTokSum += s.CompletionTokens
+		if !s.hasCacheMeasurement() {
+			continue
+		}
+		cacheCount++
+		promptTokSum += s.PromptTokens
+		cachedTokSum += *s.CachedTokens
+		if !s.hasPrediction {
+			continue
+		}
+		paired++
+		maeSum += math.Abs(float64(s.predCached - *s.CachedTokens))
 		if s.predCached > 0 {
 			predHits++
-			if s.actualCached == 0 {
+			if *s.CachedTokens == 0 {
 				falseHits++
 			}
 		}
@@ -450,26 +432,23 @@ func runSingleStrategy(
 	if tpotCount > 0 {
 		avgTPOT = tpotSum / float64(tpotCount)
 	}
-	reqHitPct := 0.0
+	reqHitPct := math.NaN()
 	if promptTokSum > 0 {
 		reqHitPct = 100.0 * float64(cachedTokSum) / float64(promptTokSum)
 	}
-	promHitPct := 0.0
-	if dQ := queriesAfter - queriesBefore; dQ > 0 {
-		promHitPct = 100.0 * float64(hitsAfter-hitsBefore) / float64(dQ)
+	promHitPct := counterRate(before, after)
+	mae := math.NaN()
+	if paired > 0 {
+		mae = maeSum / float64(paired)
 	}
-	mae := 0.0
-	if okCount > 0 {
-		mae = maeSum / float64(okCount)
-	}
-	fhPct := 0.0
+	fhPct := math.NaN()
 	if predHits > 0 {
 		fhPct = 100.0 * float64(falseHits) / float64(predHits)
 	}
 
 	return runSummary{
-		strategy:       string(strategy),
-		reqsOK:         okCount,
+		strategy: string(strategy),
+		reqsOK:   okCount, cacheCount: cacheCount,
 		reqsErr:        errCount,
 		p50TTFTMs:      pct(0.50),
 		p99TTFTMs:      pct(0.99),
@@ -495,15 +474,24 @@ func writeCSV(path string, all []reqSample) error {
 	_ = w.Write([]string{
 		"workload", "strategy", "req_idx", "backend", "status",
 		"ttft_ms", "tpot_ms", "total_ms", "prompt_tokens", "completion_tokens",
-		"predicted_cached_tokens", "actual_cached_tokens", "abs_error_tokens",
+		"predicted_cached_tokens", "actual_cached_tokens", "abs_error_tokens", "stream_error",
 	})
 	for _, s := range all {
+		var pred, actual, delta string
+		if s.hasPrediction {
+			pred = strconv.Itoa(s.predCached)
+		}
+		if s.hasCacheMeasurement() {
+			actual = strconv.Itoa(*s.CachedTokens)
+			if s.hasPrediction {
+				delta = strconv.Itoa(int(math.Abs(float64(s.predCached - *s.CachedTokens))))
+			}
+		}
 		_ = w.Write([]string{
 			s.workload, s.strategy, strconv.Itoa(s.reqIdx), s.backend, strconv.Itoa(s.status),
-			fmt.Sprintf("%.2f", s.ttftMs), fmt.Sprintf("%.2f", s.tpotMs), fmt.Sprintf("%.2f", s.totalMs),
-			strconv.Itoa(s.promptTok), strconv.Itoa(s.compTok),
-			strconv.Itoa(s.predCached), strconv.Itoa(s.actualCached),
-			strconv.Itoa(int(math.Abs(float64(s.predCached - s.actualCached)))),
+			fmt.Sprintf("%.2f", s.TTFTMs), fmt.Sprintf("%.2f", s.TPOTMs), fmt.Sprintf("%.2f", s.totalMs),
+			strconv.Itoa(s.PromptTokens), strconv.Itoa(s.CompletionTokens),
+			pred, actual, delta, s.streamError,
 		})
 	}
 	return w.Error()
@@ -513,8 +501,8 @@ func main() {
 	backendsFlag := flag.String("backends", "", "comma-separated real vLLM URLs (e.g. http://ip1:8000,http://ip2:8000)")
 	dryRunMock := flag.Bool("dry-run-mock", false, "spin up 2 local Mock vLLM instances to verify the W9 harness offline")
 	model := flag.String("model", "Qwen/Qwen2.5-7B-Instruct", "served model name")
-	workloadFlag := flag.String("workload", "all", "workload to run: all | shared | hotspot | random | mixed")
-	strategyFlag := flag.String("strategy", "all", "strategy to run: all | rr | least-load | prefix-aware | hybrid (run individually after vLLM restart for strict cold-start fairness)")
+	workloadFlag := flag.String("workload", "all", "workload to run: shared | hotspot | random | mixed | all (mock only)")
+	strategyFlag := flag.String("strategy", "all", "strategy to run: rr | least-load | prefix-aware | hybrid | all (mock only)")
 	concurrency := flag.Int("concurrency", 8, "concurrent client workers")
 	reqsPerWorkload := flag.Int("requests", 32, "number of requests per workload")
 	promptBlocks := flag.Int("prompt-blocks", 32, "approximate 16-token blocks in shared system prompt (~32 blocks = ~512 tokens)")
@@ -526,23 +514,16 @@ func main() {
 	maxKVUsage := flag.Float64("max-kv-usage", 0.90, "hybrid Stage-1 hard KV usage threshold")
 	prefixBonus := flag.Float64("prefix-bonus-weight", 8.0, "hybrid Stage-2 soft cache bonus weight")
 	headerTimeout := flag.Duration("header-timeout", 90*time.Second, "upstream response header timeout for heavy GPU loads")
+	requestTimeout := flag.Duration("request-timeout", 5*time.Minute, "total timeout per request including SSE body")
 	csvOut := flag.String("csv", "", "optional path to write raw per-request CSV log")
 	flag.Parse()
+	if *requestTimeout <= 0 {
+		fatalf("-request-timeout must be positive")
+	}
 
 	var backendURLs []string
 	if *dryRunMock {
-		m1 := httptest.NewServer(mockvllm.NewServer(mockvllm.Config{
-			ModelName: *model, TTFT: 60 * time.Millisecond, TokenInterval: 6 * time.Millisecond,
-			DefaultTokens: 8, MaxRunning: 2, BlockSize: *blockSize, MaxKVBlocks: 256,
-		}))
-		defer m1.Close()
-		m2 := httptest.NewServer(mockvllm.NewServer(mockvllm.Config{
-			ModelName: *model, TTFT: 60 * time.Millisecond, TokenInterval: 6 * time.Millisecond,
-			DefaultTokens: 8, MaxRunning: 2, BlockSize: *blockSize, MaxKVBlocks: 256,
-		}))
-		defer m2.Close()
-		backendURLs = []string{m1.URL, m2.URL}
-		fmt.Printf("[DRY-RUN MOCK MODE] Local dual mock vLLM: %v\n", backendURLs)
+		fmt.Println("[DRY-RUN MOCK MODE] Fresh mock pair per workload and strategy")
 	} else {
 		for _, part := range strings.Split(*backendsFlag, ",") {
 			if s := strings.TrimSpace(part); s != "" {
@@ -561,7 +542,11 @@ func main() {
 		router.StrategyHybrid,
 	}
 	if *strategyFlag != "" && *strategyFlag != "all" {
-		strategies = []router.Strategy{router.Strategy(*strategyFlag)}
+		selected := router.Strategy(*strategyFlag)
+		if !slices.Contains(strategies, selected) {
+			fatalf("unknown strategy %q", *strategyFlag)
+		}
+		strategies = []router.Strategy{selected}
 	}
 
 	workloads := buildWorkloads(*workloadFlag, *reqsPerWorkload, *promptBlocks, *maxOutTokens)
@@ -569,24 +554,47 @@ func main() {
 		fatalf("unknown workload %q", *workloadFlag)
 	}
 
-	fmt.Printf("=== InferRoute W9 Dual-Instance Benchmark ===\nBackends=%v | Model=%s | C=%d | Reqs/WL=%d | PromptBlocks=%d\n",
-		backendURLs, *model, *concurrency, *reqsPerWorkload, *promptBlocks)
+	if !*dryRunMock {
+		if len(strategies) != 1 || len(workloads) != 1 {
+			fatalf("external backends require one -strategy and one -workload per run; reset both caches between runs")
+		}
+		fmt.Printf("Backends=%v | cache state unverified: use fresh instances for each run\n", backendURLs)
+	}
+	fmt.Printf("=== InferRoute W9 Dual-Instance Benchmark ===\nModel=%s | C=%d | Reqs/WL=%d | PromptBlocks=%d\n",
+		*model, *concurrency, *reqsPerWorkload, *promptBlocks)
+
+	// Keep backend lifetime scoped to a single pair, including its own warmup.
+	runPair := func(wl workloadDef, st router.Strategy) (runSummary, []reqSample) {
+		urls := backendURLs
+		if *dryRunMock {
+			cfg := mockvllm.Config{
+				ModelName: *model, TTFT: 60 * time.Millisecond, TokenInterval: 6 * time.Millisecond,
+				DefaultTokens: 8, MaxRunning: 2, BlockSize: *blockSize, MaxKVBlocks: 256,
+			}
+			for range 2 {
+				srv := httptest.NewServer(mockvllm.NewServer(cfg))
+				defer srv.Close()
+				urls = append(urls, srv.URL)
+			}
+		}
+		return runSingleStrategy(
+			urls, *model, wl, st, *concurrency, *blockSize, *maxBlocksPerPod,
+			*prefixTTL, *maxQueuePerPod, *maxKVUsage, *prefixBonus, *headerTimeout, *requestTimeout,
+		)
+	}
 
 	var allSamples []reqSample
 	for _, wl := range workloads {
 		fmt.Printf("\n### %s\n", wl.title)
-		fmt.Println("| Strategy | TTFT P50 | TTFT P99 | TPOT | Req/s | Out Tok/s | Hit%(Usage) | Hit%(Prom Δ) | MAE(tok) | FalseHit% | Err |")
-		fmt.Println("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+		fmt.Println("| Strategy | TTFT P50 | TTFT P99 | TPOT | Req/s | Out Tok/s | Hit%(Usage) | Hit%(Prom Δ) | MAE(tok) | FalseHit% | Cache n/OK | Err |")
+		fmt.Println("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
 		for _, st := range strategies {
-			sum, samples := runSingleStrategy(
-				backendURLs, *model, wl, st, *concurrency, *blockSize, *maxBlocksPerPod,
-				*prefixTTL, *maxQueuePerPod, *maxKVUsage, *prefixBonus, *headerTimeout,
-			)
+			sum, samples := runPair(wl, st)
 			allSamples = append(allSamples, samples...)
-			fmt.Printf("| `%s` | %.1fms | %.1fms | %.1fms | %.1f | %.1f | %.1f%% | %.1f%% | %.1f | %.1f%% | %d |\n",
+			fmt.Printf("| `%s` | %.1fms | %.1fms | %.1fms | %.1f | %.1f | %s | %s | %s | %s | %d/%d | %d |\n",
 				sum.strategy, sum.p50TTFTMs, sum.p99TTFTMs, sum.avgTPOTMs,
-				sum.throughputRPS, sum.outTokPerSec, sum.reqHitRatePct, sum.promHitRatePct,
-				sum.maeTokens, sum.falseHitPct, sum.reqsErr)
+				sum.throughputRPS, sum.outTokPerSec, metric(sum.reqHitRatePct, "%"), metric(sum.promHitRatePct, "%"),
+				metric(sum.maeTokens, ""), metric(sum.falseHitPct, "%"), sum.cacheCount, sum.reqsOK, sum.reqsErr)
 		}
 	}
 

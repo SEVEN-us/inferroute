@@ -116,6 +116,9 @@ kubectl apply -f deploy/k8s/v1.0-gateway.yaml
 ```
 
 ### 5. 真实 GPU vLLM 冒烟与双实例对照实验
+
+v1.0.1 更新了 W5 和 W9 的实验校验。W9 外部后端必须逐次指定单个 `-workload` 和 `-strategy`，每轮开始前独立重置后端缓存。Mock 模式仍可一次运行全部组合。读取 CSV 时请同时检查 HTTP 状态与 `stream_error`，保留缺失缓存值的空单元格。
+
 - 单卡冒烟验收清单与一键脚本：[docs/w5_gpu_smoke_checklist.md](docs/w5_gpu_smoke_checklist.md)
 - 双实例双卡正式压测手册：[docs/w9_dual_gpu_guide.md](docs/w9_dual_gpu_guide.md)
 

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -15,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"inferroute/internal/bench"
 	"inferroute/internal/gateway"
 	"inferroute/internal/metrics"
 	"inferroute/internal/prefix"
@@ -55,12 +55,12 @@ func main() {
 
 	// Check 1: /metrics parsing
 	fmt.Println("[1/5] Prometheus /metrics Parse Check...")
-	collector := metrics.NewCollector(staticSel, store, metrics.CollectorConfig{Timeout: 3 * time.Second})
-	collector.ScrapeOnce(context.Background())
-	snap := store.Snapshot("static", time.Now(), 10*time.Second)
-	if snap.Stale {
-		fatalf("failed to scrape/parse real vLLM /metrics at %s/metrics", *vllmURL)
+	client := &http.Client{Timeout: 2 * time.Minute}
+	snap, err := loadMetrics(context.Background(), *vllmURL)
+	if err != nil || snap.Running != 0 || snap.Waiting != 0 {
+		fatalf("metrics require an idle, dedicated backend: running=%d waiting=%d err=%v", snap.Running, snap.Waiting, err)
 	}
+	store.UpdateMetrics("static", snap)
 	fmt.Printf("  PASS: running=%d waiting=%d kv_cache_usage=%.4f\n", snap.Running, snap.Waiting, snap.KVCacheUsage)
 
 	// Check 2: OpenAI Non-Streaming API
@@ -71,18 +71,24 @@ func main() {
 		"max_tokens": 8,
 		"stream":     false,
 	})
-	resp, err := http.Post(gwSrv.URL+"/v1/chat/completions", "application/json", bytes.NewReader(nonStreamBody))
+	resp, err := client.Post(gwSrv.URL+"/v1/chat/completions", "application/json", bytes.NewReader(nonStreamBody))
 	if err != nil || resp.StatusCode != http.StatusOK {
 		fatalf("non-streaming failed: err=%v resp=%v", err, resp)
 	}
-	rawNonStream, _ := io.ReadAll(resp.Body)
+	rawNonStream, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	resp.Body.Close()
+	var completion struct {
+		Choices []struct{ Message struct{ Content string } }
+	}
+	if readErr != nil || json.Unmarshal(rawNonStream, &completion) != nil || len(completion.Choices) == 0 || completion.Choices[0].Message.Content == "" {
+		fatalf("invalid non-streaming response")
+	}
 	fmt.Printf("  PASS: HTTP 200 (%d bytes)\n", len(rawNonStream))
 
-	// Check 3 & 4: SSE Streaming + Automatic Prefix Caching (cached_tokens + TTFT drop)
+	// Compare observed cache hits. A single TTFT pair is diagnostic only.
 	fmt.Println("[3/5 & 4/5] SSE Streaming + Automatic Prefix Caching Check (Cold vs Warm)...")
-	longPrefix := strings.Repeat("Kubernetes Informer uses List-Watch with ResourceVersion and DeltaFIFO to keep local caches synchronized with apiserver efficiently. ", 30)
-	runStream := func(tag, question string) (ttft, total time.Duration, pred, promptTok, cachedTok int) {
+	longPrefix := fmt.Sprintf("Probe %d. ", time.Now().UnixNano()) + strings.Repeat("Kubernetes Informer uses List-Watch with ResourceVersion and DeltaFIFO to keep local caches synchronized with apiserver efficiently. ", 30)
+	runStream := func(tag, question string) int {
 		body, _ := json.Marshal(map[string]any{
 			"model": *model,
 			"messages": []map[string]string{
@@ -94,57 +100,32 @@ func main() {
 			"stream_options": map[string]bool{"include_usage": true},
 		})
 		start := time.Now()
-		r, err := http.Post(gwSrv.URL+"/v1/chat/completions", "application/json", bytes.NewReader(body))
+		r, err := client.Post(gwSrv.URL+"/v1/chat/completions", "application/json", bytes.NewReader(body))
 		if err != nil || r.StatusCode != http.StatusOK {
 			fatalf("%s stream failed: err=%v", tag, err)
 		}
 		defer r.Body.Close()
-		pred, _ = strconv.Atoi(r.Header.Get("X-InferRoute-Predicted-Cached-Tokens"))
+		pred, _ := strconv.Atoi(r.Header.Get("X-InferRoute-Predicted-Cached-Tokens"))
 
-		scanner := bufio.NewScanner(r.Body)
-		gotFirst := false
-		for scanner.Scan() {
-			line := scanner.Text()
-			if !strings.HasPrefix(line, "data: ") {
-				continue
-			}
-			data := strings.TrimPrefix(line, "data: ")
-			if data == "[DONE]" {
-				break
-			}
-			var chunk struct {
-				Choices []struct {
-					Delta struct {
-						Content string `json:"content"`
-					} `json:"delta"`
-				} `json:"choices"`
-				Usage *struct {
-					PromptTokens        int `json:"prompt_tokens"`
-					PromptTokensDetails *struct {
-						CachedTokens int `json:"cached_tokens"`
-					} `json:"prompt_tokens_details"`
-				} `json:"usage"`
-			}
-			if json.Unmarshal([]byte(data), &chunk) == nil {
-				if !gotFirst && len(chunk.Choices) > 0 && chunk.Choices[0].Delta.Content != "" {
-					ttft = time.Since(start)
-					gotFirst = true
-				}
-				if chunk.Usage != nil {
-					promptTok = chunk.Usage.PromptTokens
-					if chunk.Usage.PromptTokensDetails != nil {
-						cachedTok = chunk.Usage.PromptTokensDetails.CachedTokens
-					}
-				}
-			}
+		var result bench.Stream
+		if reason := result.ReadSSE(r.Body, start); reason != "" {
+			fatalf("%s stream: %s", tag, reason)
 		}
-		total = time.Since(start)
+		if !result.ValidCache() {
+			fatalf("%s invalid or missing cached_tokens", tag)
+		}
+		total := time.Since(start)
+		ttft := time.Duration(result.TTFTMs * float64(time.Millisecond))
 		fmt.Printf("  %-4s | TTFT=%4v | Total=%5v | prompt_tokens=%d | predicted_cached=%d | real_cached_tokens=%d\n",
-			tag, ttft.Round(time.Millisecond), total.Round(time.Millisecond), promptTok, pred, cachedTok)
-		return
+			tag, ttft.Round(time.Millisecond), total.Round(time.Millisecond), result.PromptTokens, pred, *result.CachedTokens)
+		return *result.CachedTokens
 	}
-	runStream("COLD", "Summarize the core mechanism in one short sentence.")
-	runStream("WARM", "What happens on 410 Gone in one short sentence?")
+	cold := runStream("COLD", "Summarize the core mechanism in one short sentence.")
+	warm := runStream("WARM", "What happens on 410 Gone in one short sentence?")
+
+	if warm <= cold {
+		fatalf("WARM cached_tokens=%d must exceed COLD=%d", warm, cold)
+	}
 
 	// Check 5: Client Disconnect Context Cancellation
 	fmt.Println("[5/5] Client Disconnect Context Cancellation Check...")
@@ -158,22 +139,56 @@ func main() {
 	})
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, gwSrv.URL+"/v1/chat/completions", bytes.NewReader(longGenBody))
 	req.Header.Set("Content-Type", "application/json")
-	cResp, err := http.DefaultClient.Do(req)
+	cResp, err := client.Do(req)
 	if err != nil {
 		fatalf("cancel check request failed: %v", err)
 	}
-	sc := bufio.NewScanner(cResp.Body)
-	for sc.Scan() {
-		if strings.HasPrefix(sc.Text(), "data: {") {
-			cancel()
-			cResp.Body.Close()
-			break
+	defer cResp.Body.Close()
+	if cResp.StatusCode != http.StatusOK {
+		fatalf("cancel HTTP %d", cResp.StatusCode)
+	}
+	if reason := bench.ReadFirstText(cResp.Body); reason != "" {
+		fatalf("cancel missing text: %s", reason)
+	}
+	active, err := loadMetrics(ctx, *vllmURL)
+	if err != nil || active.Running != 1 || active.Waiting != 0 || store.Inflight("static") != 1 {
+		fatalf("cancel cannot verify active generation: running=%d inflight=%d err=%v", active.Running, store.Inflight("static"), err)
+	}
+	const cancelBudget = 500 * time.Millisecond
+	start := time.Now()
+	cancel()
+	cResp.Body.Close()
+	deadline, stop := context.WithDeadline(context.Background(), start.Add(cancelBudget))
+	defer stop()
+	for {
+		after, err := loadMetrics(deadline, *vllmURL)
+		if err != nil {
+			fatalf("cancel metrics unavailable: %v", err)
+		}
+		inflight := store.Inflight("static")
+		if after.Running == 0 && after.Waiting == 0 && inflight == 0 && time.Since(start) <= cancelBudget {
+			fmt.Printf("  PASS: post-cancel backend running=0, gateway inflight=0 after %v\n", time.Since(start))
+			return
+		}
+		select {
+		case <-deadline.Done():
+			fatalf("cancel timeout: running=%d waiting=%d inflight=%d", after.Running, after.Waiting, inflight)
+		case <-time.After(20 * time.Millisecond):
 		}
 	}
-	time.Sleep(500 * time.Millisecond)
-	collector.ScrapeOnce(context.Background())
-	afterCancel := store.Snapshot("static", time.Now(), 10*time.Second)
-	fmt.Printf("  PASS: post-cancel backend running=%d, gateway inflight=%d\n", afterCancel.Running, store.Inflight("static"))
+}
+
+func loadMetrics(ctx context.Context, base string) (metrics.PodMetrics, error) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	m, err := bench.Scrape(ctx, base)
+	if err != nil {
+		return m, err
+	}
+	if !m.HasRunning || !m.HasWaiting || !m.HasKV || m.Running < 0 || m.Waiting < 0 || m.KVCacheUsage < 0 || m.KVCacheUsage > 1 {
+		return m, fmt.Errorf("missing or invalid running, waiting or KV metrics")
+	}
+	return m, nil
 }
 
 func fatalf(format string, args ...any) {

@@ -17,11 +17,13 @@ import (
 
 // PodMetrics holds scraped vLLM Prometheus metrics for one Pod.
 type PodMetrics struct {
-	Running            int64
-	Waiting            int64
-	KVCacheUsage       float64
-	PrefixCacheHits    int64
-	PrefixCacheQueries int64
+	Running                       int64
+	Waiting                       int64
+	KVCacheUsage                  float64
+	PrefixCacheHits               int64
+	PrefixCacheQueries            int64
+	HasHits, HasQueries           bool
+	HasRunning, HasWaiting, HasKV bool
 }
 
 // PodState combines scraped metrics with real-time local inflight reservations.
@@ -62,19 +64,24 @@ func ParsePrometheus(body string) (PodMetrics, error) {
 
 		switch name {
 		case "vllm:num_requests_running":
+			out.HasRunning = true
 			out.Running += int64(math.Round(val))
 			parsedOK = true
 		case "vllm:num_requests_waiting":
+			out.HasWaiting = true
 			out.Waiting += int64(math.Round(val))
 			parsedOK = true
 		case "vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc":
+			out.HasKV = true
 			kvSum += val
 			kvCount++
 			parsedOK = true
 		case "vllm:prefix_cache_hits", "vllm:prefix_cache_hits_total":
+			out.HasHits = true
 			out.PrefixCacheHits += int64(math.Round(val))
 			parsedOK = true
 		case "vllm:prefix_cache_queries", "vllm:prefix_cache_queries_total":
+			out.HasQueries = true
 			out.PrefixCacheQueries += int64(math.Round(val))
 			parsedOK = true
 		}
